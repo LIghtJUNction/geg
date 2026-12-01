@@ -33,6 +33,22 @@ pub enum Command {
         #[arg(long, default_value = ".geg/index.sqlite3")]
         index: PathBuf,
     },
+    /// Run a long-lived Model Context Protocol server over stdio
+    Mcp {
+        /// Files/directories to serve (defaults to the current directory)
+        paths: Vec<PathBuf>,
+        /// Index database path (defaults to ./.geg/index.sqlite3)
+        #[arg(long)]
+        index: Option<PathBuf>,
+    },
+    /// Watch paths and incrementally refresh a persistent index
+    Watch {
+        /// Files/directories to watch (defaults to the current directory)
+        paths: Vec<PathBuf>,
+        /// Index database path (defaults to ./.geg/index.sqlite3)
+        #[arg(long)]
+        index: Option<PathBuf>,
+    },
 }
 
 /// Geg Embeds Gemma — local semantic grep. No network requests, ever.

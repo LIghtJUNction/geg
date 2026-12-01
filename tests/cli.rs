@@ -249,6 +249,43 @@ fn stdin_and_interactive_protocol() {
 }
 
 #[test]
+fn mcp_tools_list_does_not_require_a_model() {
+    let f = Fixture::new();
+    fs::remove_file(f.dir.path().join("model.gguf")).unwrap();
+    let mut child = f
+        .command()
+        .args(["mcp", "."])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n\
+{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let text = stdout(&output);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 1);
+    let response: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    let names: Vec<_> = response["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["search", "reindex"]);
+}
+
+#[test]
 fn explicit_index_is_incremental_atomic_and_independent_of_sources() {
     let f = Fixture::new();
     f.write("a.txt", "security\n");
@@ -285,6 +322,51 @@ fn explicit_index_is_incremental_atomic_and_independent_of_sources() {
         Some(2)
     );
     assert!(!f.dir.path().join(".geg").exists());
+}
+
+#[test]
+fn index_refresh_only_rewrites_changed_and_removed_files() {
+    let f = Fixture::new();
+    f.write("a.txt", "security\n");
+    f.write("b.txt", "flowers\n");
+    f.seed("title: none | text: security\n", true);
+    f.seed("title: none | text: flowers\n", false);
+    assert!(
+        f.run(&["index", "a.txt", "b.txt", "-o", "index.db"])
+            .status
+            .success()
+    );
+
+    f.write("a.txt", "security\nsecurity\n");
+    let updated: serde_json::Value = serde_json::from_str(&stdout(
+        &f.run(&["index", "a.txt", "b.txt", "-o", "index.db"]),
+    ))
+    .unwrap();
+    assert_eq!(updated["stats"]["embedded"], 0);
+    assert_eq!(updated["stats"]["chunks"], 3);
+    assert_eq!(updated["stats"]["cache_hits"], 3);
+    fs::remove_file(f.dir.path().join("b.txt")).unwrap();
+    assert!(
+        f.run(&["index", "a.txt", "-o", "index.db"])
+            .status
+            .success()
+    );
+
+    let index = Connection::open(f.dir.path().join("index.db")).unwrap();
+    assert_eq!(
+        index
+            .query_row("SELECT count(*) FROM files_v1", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        index
+            .query_row("SELECT count(*) FROM chunks_v3", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
 }
 
 #[test]
@@ -359,7 +441,11 @@ fn markdown_has_one_schema_and_escapes_source_content() {
     f.seed("title: none | text: security\n", true);
     // The punctuation-only chunk is deliberately not seeded: it must not invoke the model.
     let out = stdout(&f.run(&["--format", "md", "login", "a.txt"]));
-    assert_eq!(out.matches("| path | line | symbol | score | text |").count(), 1);
+    assert_eq!(
+        out.matches("| path | line | symbol | score | text |")
+            .count(),
+        1
+    );
     assert_eq!(out.lines().count(), 4);
     assert!(
         out.contains("a &#124; &lt;script&gt; &#96;code&#96;"),

@@ -235,6 +235,19 @@ fn apply_file(args: &mut Args, matches: &ArgMatches, path: &Path) -> Result<()> 
                     *value = index;
                 }
             }
+            Some(Command::Mcp { index: value, .. } | Command::Watch { index: value, .. }) => {
+                let supplied = matches
+                    .subcommand_matches("mcp")
+                    .and_then(|m| m.value_source("index"))
+                    == Some(ValueSource::CommandLine)
+                    || matches
+                        .subcommand_matches("watch")
+                        .and_then(|m| m.value_source("index"))
+                        == Some(ValueSource::CommandLine);
+                if !supplied {
+                    *value = Some(index);
+                }
+            }
             _ => {}
         }
     }

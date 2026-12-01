@@ -65,6 +65,8 @@ pub struct Searcher<'a> {
     index_cache: Cache,
     engine: Option<Engine>,
     pub(crate) revision: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
+    code_override: Option<bool>,
+    top_override: Option<usize>,
     hint_emitted: bool,
     pub(crate) progress: crate::progress::Progress,
 }
@@ -101,6 +103,8 @@ impl<'a> Searcher<'a> {
             index_cache,
             engine: None,
             revision: None,
+            code_override: None,
+            top_override: None,
             hint_emitted: false,
             progress,
         })
@@ -250,7 +254,7 @@ impl<'a> Searcher<'a> {
     }
 
     pub(crate) fn query_vector(&mut self, query: &str, stats: &mut Stats) -> Result<Vec<Vec<f32>>> {
-        let task = if self.args.code {
+        let task = if self.code_override.unwrap_or(self.args.code) {
             "code retrieval"
         } else {
             "search result"
@@ -266,7 +270,12 @@ impl<'a> Searcher<'a> {
     }
 
     pub(crate) fn limit(&self) -> usize {
-        self.args.top as usize
+        self.top_override.unwrap_or(self.args.top as usize)
+    }
+
+    pub fn set_search_options(&mut self, code: bool, top: usize) {
+        self.code_override = Some(code);
+        self.top_override = Some(top);
     }
 
     pub fn search(&mut self, query: &str) -> Result<Response> {

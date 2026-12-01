@@ -7,10 +7,12 @@ mod config;
 mod embedding;
 mod index;
 mod input;
+mod mcp;
 mod pretty;
 mod progress;
 mod search;
 mod tui;
+mod watch;
 
 use std::{
     io::{self, BufRead, IsTerminal, Read, Write},
@@ -66,6 +68,22 @@ fn run(args: &mut Args, matches: &clap::ArgMatches) -> Result<u8> {
         .cache
         .clone()
         .unwrap_or_else(|| defaults.join("vectors.sqlite3"));
+    if let Some(Command::Mcp { paths, index }) = args.command.clone() {
+        let index = index.unwrap_or(index::default_path()?);
+        args.index_path = Some(index.clone());
+        args.quiet = true;
+        args.no_messages = true;
+        args.no_progress = true;
+        return mcp::run(args, &paths, &index, model, cache_path);
+    }
+    if let Some(Command::Watch {
+        index: Some(path), ..
+    }) = args.command.clone()
+    {
+        args.index_path = Some(path);
+    } else if matches!(args.command, Some(Command::Watch { .. })) {
+        args.index_path = Some(index::default_path()?);
+    }
     if let Some(Command::Cache { action }) = &args.command {
         let stdout = io::stdout();
         let mut out = io::BufWriter::new(stdout.lock());
@@ -125,6 +143,43 @@ fn run(args: &mut Args, matches: &clap::ArgMatches) -> Result<u8> {
                 out.flush()?;
                 Ok(u8::from(!matched))
             }
+            Command::Watch { paths, index } => {
+                let paths = if paths.is_empty() {
+                    vec![PathBuf::from(".")]
+                } else {
+                    paths.clone()
+                };
+                let index = args
+                    .index_path
+                    .clone()
+                    .or_else(|| index.clone())
+                    .unwrap_or(index::default_path()?);
+                let initial = searcher.build_index(&paths, &index)?;
+                if !args.quiet {
+                    serde_json::to_writer(
+                        &mut out,
+                        &serde_json::json!({"index": index, "stats": initial}),
+                    )?;
+                    writeln!(out)?;
+                    out.flush()?;
+                }
+                for changed in watch::spawn(&paths, &index)? {
+                    match changed.and_then(|_| searcher.build_index(&paths, &index)) {
+                        Ok(stats) if !args.quiet => {
+                            serde_json::to_writer(
+                                &mut out,
+                                &serde_json::json!({"index": index, "stats": stats}),
+                            )?;
+                            writeln!(out)?;
+                            out.flush()?;
+                        }
+                        Ok(_) => {}
+                        Err(error) => eprintln!("geg watch: incremental reindex failed: {error:#}"),
+                    }
+                }
+                Ok(0)
+            }
+            Command::Mcp { .. } => unreachable!("mcp handled before model setup"),
         };
     }
     if args.interactive {
@@ -336,7 +391,10 @@ fn main() -> ExitCode {
     let result = run(&mut args, &matches);
     if result.is_ok()
         && (args.query.is_some() || args.command.is_some() || args.tui || args.interactive)
-        && !matches!(args.command, Some(Command::Skill))
+        && !matches!(
+            args.command,
+            Some(Command::Skill | Command::Mcp { .. } | Command::Watch { .. })
+        )
         && let Ok(root) = cache_dir()
     {
         let path = args

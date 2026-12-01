@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -14,7 +14,7 @@ use crate::{
     search::{Hit, Response, Searcher, Stats, insert_hit},
 };
 
-const INDEX_FORMAT: &str = "geg-index-v3-symbols";
+const INDEX_FORMAT: &str = "geg-index-v4-incremental";
 
 pub fn default_path() -> Result<PathBuf> {
     Ok(std::env::current_dir()?.join(".geg/index.sqlite3"))
@@ -26,11 +26,47 @@ fn open(path: &Path) -> Result<Connection> {
     db.busy_timeout(Duration::from_secs(30))?;
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2048; PRAGMA mmap_size=0;
         CREATE TABLE IF NOT EXISTS meta_v1 (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS files_v1 (path TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS files_v1 (path TEXT PRIMARY KEY, modified_ns INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS vectors_v1 (key BLOB PRIMARY KEY, vector BLOB NOT NULL) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS chunks_v3 (path TEXT NOT NULL, line INTEGER NOT NULL, text TEXT NOT NULL, vector_key BLOB NOT NULL, symbol TEXT NOT NULL DEFAULT '');
         CREATE INDEX IF NOT EXISTS chunks_vector_key ON chunks_v3(vector_key);")?;
+    if !has_column(&db, "files_v1", "modified_ns")? {
+        db.execute(
+            "ALTER TABLE files_v1 ADD COLUMN modified_ns INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !has_column(&db, "files_v1", "size")? {
+        db.execute(
+            "ALTER TABLE files_v1 ADD COLUMN size INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     Ok(db)
+}
+
+fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut statement = db.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn file_signature(path: &Path) -> Result<(i64, i64)> {
+    let metadata = fs::metadata(path)?;
+    let modified = metadata
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    Ok((
+        i64::try_from(modified).unwrap_or(i64::MAX),
+        i64::try_from(metadata.len()).unwrap_or(i64::MAX),
+    ))
 }
 
 fn decode(bytes: &[u8], dimensions: usize) -> Result<Vec<f32>> {
@@ -69,16 +105,59 @@ impl Searcher<'_> {
         let mut shm = output.as_os_str().to_os_string();
         shm.push("-shm");
         let transaction = db.transaction()?;
-        transaction.execute("DELETE FROM chunks_v3", [])?;
-        transaction.execute("DELETE FROM files_v1", [])?;
+        let build_meta = [
+            ("model", self.model_hash.to_hex().to_string()),
+            ("dimensions", self.dimensions.to_string()),
+            ("ignore_case", self.args.ignore_case.to_string()),
+            ("chunk_lines", self.args.chunk_lines.to_string()),
+            ("embedding_format", crate::cache::FORMAT.to_owned()),
+            ("format", INDEX_FORMAT.to_owned()),
+        ];
+        let rebuild = build_meta.iter().try_fold(false, |rebuild, (key, value)| {
+            let current: Option<String> = transaction
+                .query_row("SELECT value FROM meta_v1 WHERE key=?1", [key], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            Ok::<_, anyhow::Error>(rebuild || current.as_deref() != Some(value))
+        })?;
+        if rebuild {
+            transaction.execute("DELETE FROM chunks_v3", [])?;
+            transaction.execute("DELETE FROM files_v1", [])?;
+        }
         let mut stats = Stats::default();
+        let mut seen = BTreeSet::new();
         input::visit_files(paths, self.args.no_ignore, self.args.hidden, |path| {
             let absolute = fs::canonicalize(path)?;
             if absolute == output || absolute.as_os_str() == wal || absolute.as_os_str() == shm {
                 return Ok(());
             }
+            let label = absolute.to_string_lossy().into_owned();
+            if !seen.insert(label.clone()) {
+                return Ok(());
+            }
+            let signature = file_signature(&absolute)?;
+            let previous: Option<(i64, i64)> = transaction
+                .query_row(
+                    "SELECT modified_ns, size FROM files_v1 WHERE path=?1",
+                    [&label],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if previous == Some(signature) {
+                let chunks = transaction.query_row(
+                    "SELECT count(*) FROM chunks_v3 WHERE path=?1",
+                    [&label],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                let chunks = u64::try_from(chunks)?;
+                stats.files += 1;
+                stats.chunks += chunks;
+                stats.cache_hits += chunks;
+                return Ok(());
+            }
+            transaction.execute("DELETE FROM chunks_v3 WHERE path=?1", [&label])?;
             self.read_file(&absolute, |this, reader, label| {
-                transaction.execute("INSERT OR IGNORE INTO files_v1 VALUES (?1)", [label])?;
                 input::chunks(reader, this.args.chunk_lines, |line, text, symbol| {
                     if !input::searchable(text) {
                         return Ok(());
@@ -123,16 +202,24 @@ impl Searcher<'_> {
                     Ok(())
                 })
             })?;
+            transaction.execute(
+                "INSERT OR REPLACE INTO files_v1(path, modified_ns, size) VALUES (?1, ?2, ?3)",
+                params![label, signature.0, signature.1],
+            )?;
             stats.files += 1;
             Ok(())
         })?;
-        for (key, value) in [
-            ("model", self.model_hash.to_hex().to_string()),
-            ("dimensions", self.dimensions.to_string()),
-            ("ignore_case", self.args.ignore_case.to_string()),
-            ("embedding_format", crate::cache::FORMAT.to_owned()),
-            ("format", INDEX_FORMAT.to_owned()),
-        ] {
+        let indexed: Vec<String> = transaction
+            .prepare("SELECT path FROM files_v1")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for path in indexed {
+            if !seen.contains(&path) {
+                transaction.execute("DELETE FROM chunks_v3 WHERE path=?1", [&path])?;
+                transaction.execute("DELETE FROM files_v1 WHERE path=?1", [&path])?;
+            }
+        }
+        for (key, value) in build_meta {
             transaction.execute(
                 "INSERT OR REPLACE INTO meta_v1 VALUES (?1, ?2)",
                 params![key, value],

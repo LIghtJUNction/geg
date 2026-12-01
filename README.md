@@ -51,6 +51,23 @@ geg query --code 'retry failed requests'
 
 > **不是 GNU grep 的替代品。** 语义分数不是相关概率；默认快速筛选也可能漏掉没有共同关键词的相关实现。精确符号、正则、全部引用请用 `rg` / `grep`。首次完整建库并不保证在 10 秒内完成。
 
+## MCP 常驻服务 / MCP service
+
+`geg mcp` 通过 stdin/stdout 的换行 JSON-RPC 2.0 提供 MCP；模型和索引上下文只初始化一次，文件变化会以 500 ms 防抖增量更新索引。`geg watch .` 可单独运行同类监听，不启动 MCP。
+
+`geg mcp` speaks MCP over newline-delimited JSON-RPC 2.0 on stdin/stdout. It keeps the model resident and incrementally refreshes the index after a 500 ms debounce; `geg watch .` runs the watcher without MCP.
+
+```json
+{
+  "mcpServers": {
+    "geg": {
+      "command": "geg",
+      "args": ["mcp", "."]
+    }
+  }
+}
+```
+
 ## 安装
 
 ### 命令行
@@ -195,7 +212,7 @@ geg index src/ docs/
 ```
 
 - **完整快照**：索引不做词法候选筛选；建库首次需处理所有有效块，不承诺 10 秒内完成。查询扫描已存向量，不再遍历源码。
-- **增量推理**：重建仍扫描输入，但未变内容复用向量；成功后清除已删除/修改块的旧向量。不自动监听文件变化。
+- **增量更新**：重建仍扫描文件列表，但跳过未变文件；成功后清除已删除/修改块的旧向量。`geg watch` 与 `geg mcp` 会监听变化并以 500 ms 防抖自动刷新。
 - **单份文档向量**：向量只保留在索引中，同内容共享一份；成功提交后移除对应全局向量副本。查询向量仍留全局缓存。普通搜索会直接借用默认/配置索引中的向量，不复制回来。
 - **失败保护**：事务失败保留上次完整索引；全局向量转移发生在索引提交之后。极端情况下若提交后的转移失败，可能暂有冗余副本，再运行建索引即可重试去重。
 - **兼容性**：模型、维度及 `-i` 必须一致；`--code` 只影响查询，不要求重建。0.1.0 的旧索引需要重建以使用新版格式和单份向量存储。

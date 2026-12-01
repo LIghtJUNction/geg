@@ -11,6 +11,7 @@ use serde::Serialize;
 use crate::{
     cache::Cache,
     cli::Args,
+    codegraph,
     embedding::{self, Engine},
     input,
 };
@@ -333,6 +334,14 @@ impl<'a> Searcher<'a> {
                 }
             } else {
                 self.scan_file(&path, &query_vector, &mut hits, &mut counts, &mut stats)?;
+            }
+        }
+        if self.args.codegraph {
+            let symbols = codegraph::lookup(&self.args.paths, &crate::candidates::terms(query));
+            for hit in &mut hits {
+                if let Some(symbol) = codegraph::symbol_at(&symbols, &hit.path, hit.line) {
+                    hit.symbol = symbol.to_owned();
+                }
             }
         }
         self.progress.finish(&stats);

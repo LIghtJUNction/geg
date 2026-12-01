@@ -44,7 +44,7 @@ pub enum Command {
     disable_help_flag = true,
     subcommand_negates_reqs = true,
     subcommand_precedence_over_arg = true,
-    after_help = "Examples:\n  geg 'release a resource' src/\n  cat notes.txt | geg 'travel plans'\n  printf 'authentication\\nretry logic\\n' | geg --interactive src/\n\nExit codes: 0 = matches, 1 = no matches, 2 = error.\nModel: text-only EmbeddingGemma 2 GGUF; set GEG_MODEL or --model."
+    after_help = "Examples:\n  geg 'release a resource' src/\n  cat notes.txt | geg 'travel plans'\n  printf 'authentication\\nretry logic\\n' | geg --interactive src/\n\nExit codes: 0 = matches, 1 = no matches, 2 = error.\nModel: text-only EmbeddingGemma 2 GGUF (Q8_0, Q4_K_M and other llama.cpp quantizations); set GEG_MODEL or --model. GEG_DEBUG prints general.file_type."
 )]
 pub struct Args {
     #[command(subcommand)]
@@ -142,9 +142,12 @@ pub struct Args {
     pub query: Option<String>,
     /// Files/directories; '-' or no paths reads stdin
     pub paths: Vec<PathBuf>,
-    /// Local GGUF weights (never downloaded automatically)
+    /// Local GGUF weights (never downloaded); Q8_0 and Q4_K_M are supported
     #[arg(long, env = "GEG_MODEL", global = true)]
     pub model: Option<PathBuf>,
+    /// Augment fast candidate selection and symbols with a local codegraph index
+    #[arg(long, global = true)]
+    pub codegraph: bool,
     /// SQLite vector cache location
     #[arg(long, env = "GEG_CACHE", global = true)]
     pub cache: Option<PathBuf>,

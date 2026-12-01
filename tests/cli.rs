@@ -359,7 +359,11 @@ fn markdown_has_one_schema_and_escapes_source_content() {
     f.seed("title: none | text: security\n", true);
     // The punctuation-only chunk is deliberately not seeded: it must not invoke the model.
     let out = stdout(&f.run(&["--format", "md", "login", "a.txt"]));
-    assert_eq!(out.matches("| path | line | symbol | score | text |").count(), 1);
+    assert_eq!(
+        out.matches("| path | line | symbol | score | text |")
+            .count(),
+        1
+    );
     assert_eq!(out.lines().count(), 4);
     assert!(
         out.contains("a &#124; &lt;script&gt; &#96;code&#96;"),
@@ -382,7 +386,7 @@ fn dotfile_config_cli_env_precedence_and_validation() {
     f.seed("title: none | text: flowers\n", false);
     f.write(
         ".gegrc.toml",
-        "model = 'not-the-model.gguf'\ncode = true\njsonl = true\ntop = 1\nthreshold = 0.8\n",
+        "model = 'not-the-model.gguf'\ncode = true\ncodegraph = true\njsonl = true\ntop = 1\nthreshold = 0.8\n",
     );
     let out = stdout(&f.run(&["login", "a.txt"]));
     let hit: serde_json::Value = serde_json::from_str(out.trim()).unwrap();

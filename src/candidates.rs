@@ -1,6 +1,6 @@
 //! Bounded first-pass retrieval for unindexed repositories. Not exhaustive semantic search.
 use crate::{
-    input,
+    codegraph, input,
     search::{Hit, Response, Searcher, Stats, best_score},
 };
 use anyhow::{Result, ensure};
@@ -53,7 +53,7 @@ fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x3400..=0x9fff | 0x20000..=0x2ffff)
 }
 
-fn terms(query: &str) -> Vec<String> {
+pub(crate) fn terms(query: &str) -> Vec<String> {
     let query = query.to_lowercase();
     let mut terms = BTreeSet::new();
     for token in query.split(|c: char| !c.is_alphanumeric()) {
@@ -269,6 +269,29 @@ impl Selection {
         chunks.sort_unstable_by(|a, b| b.cmp(a));
         chunks
     }
+    fn inject_codegraph(&mut self, symbols: &[codegraph::Symbol], chunk_lines: u32) {
+        const SYMBOL_BOOST: f32 = 32.0;
+        for symbol in symbols {
+            let retained = std::mem::take(&mut self.chunks).into_iter().filter(|item| {
+                item.0.path != symbol.path
+                    || item.0.line < symbol.start_line
+                    || item.0.line > symbol.end_line
+            });
+            self.chunks = retained.collect();
+            for chunk in codegraph::chunks(symbol, chunk_lines) {
+                self.offer(Candidate {
+                    path: symbol.path.clone(),
+                    line: chunk.line,
+                    text: chunk.text,
+                    symbol: symbol.name.clone(),
+                    lexical: SYMBOL_BOOST,
+                    test_only: Path::new(&symbol.path)
+                        .components()
+                        .any(|part| matches!(part.as_os_str().to_str(), Some("tests" | "scripts"))),
+                });
+            }
+        }
+    }
     fn collect(
         &mut self,
         reader: impl BufRead,
@@ -406,6 +429,12 @@ impl Searcher<'_> {
                 self.collect_file(&path, &mut selection, &mut stats, false)?;
             }
         }
+        let symbols = if self.args.codegraph {
+            codegraph::lookup(&self.args.paths, &selection.terms)
+        } else {
+            Vec::new()
+        };
+        selection.inject_codegraph(&symbols, self.args.chunk_lines);
         stats.candidate_chunks = selection.chunks.len() as u64;
         if stats.chunks > stats.candidate_chunks && !self.args.quiet && !self.args.no_messages {
             self.progress.message(format!(
@@ -465,13 +494,20 @@ impl Searcher<'_> {
                     } else {
                         score
                     };
+                    let symbol = codegraph::symbol_at(&symbols, &candidate.path, candidate.line)
+                        .filter(|symbol| !symbol.is_empty())
+                        .or_else(|| {
+                            (!candidate.symbol.is_empty()).then_some(candidate.symbol.as_str())
+                        })
+                        .unwrap_or_default()
+                        .to_owned();
                     ranked.push((
                         rank,
                         Hit {
                             path: candidate.path,
                             line: candidate.line,
                             text: candidate.text,
-                            symbol: candidate.symbol,
+                            symbol,
                             score,
                         },
                     ));

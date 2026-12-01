@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
     cache::Cache,
-    input,
+    codegraph, input,
     search::{Hit, Response, Searcher, Stats, insert_hit},
 };
 
@@ -226,6 +226,15 @@ impl Searcher<'_> {
                     },
                     self.limit(),
                 );
+            }
+        }
+        if self.args.codegraph {
+            let paths: Vec<_> = hits.iter().map(|hit| PathBuf::from(&hit.path)).collect();
+            let symbols = codegraph::lookup(&paths, &crate::candidates::terms(query));
+            for hit in &mut hits {
+                if let Some(symbol) = codegraph::symbol_at(&symbols, &hit.path, hit.line) {
+                    hit.symbol = symbol.to_owned();
+                }
             }
         }
         self.progress.finish(&stats);

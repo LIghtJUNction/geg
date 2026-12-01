@@ -67,7 +67,18 @@ impl Engine {
                 .with_main_gpu(i32::try_from(gpu_device.unwrap_or(0))?)
                 .with_load_mode(LlamaLoadMode::Auto),
         )
-        .context("loading GGUF; use a text-only EmbeddingGemma 2 GGUF")?;
+        .with_context(|| {
+            format!(
+                "loading GGUF {}; use a text-only EmbeddingGemma 2 GGUF (quantized Q8_0, Q4_K_M and other llama.cpp formats are supported; verify the source file is not truncated)",
+                path.display()
+            )
+        })?;
+        if std::env::var_os("GEG_DEBUG").is_some() {
+            let file_type = model
+                .meta_val_str("general.file_type", 128)
+                .unwrap_or_else(|_| "unknown".to_owned());
+            eprintln!("geg: model quantization (general.file_type): {file_type}");
+        }
         ensure!(
             model.n_embd_out() == 768
                 && model.meta_val_str("general.architecture", 128)? == "gemma-embedding2",

@@ -17,6 +17,7 @@ struct Candidate {
     path: String,
     line: u64,
     text: String,
+    symbol: String,
     lexical: f32,
     test_only: bool,
 }
@@ -296,7 +297,7 @@ impl Selection {
         let mut file = Selection::new(Vec::new(), file_limit);
         let mut in_import = false;
         let mut test_only = false;
-        input::chunks(reader, chunk_lines, |line, text| {
+        input::chunks(reader, chunk_lines, |line, text, symbol| {
             if !input::searchable(text) {
                 return Ok(());
             }
@@ -306,6 +307,7 @@ impl Selection {
             }
             test_only |= text.contains("#[cfg(test)]");
             let lower = text.to_lowercase();
+            let lower_symbol = symbol.to_lowercase();
             let identifiers = if self.code {
                 identifiers(&lower)
             } else {
@@ -323,7 +325,12 @@ impl Selection {
                             } else {
                                 0.0
                             }
-                            + if lower_path.contains(term) { 2.0 } else { 0.0 })
+                            + if lower_path.contains(term) { 2.0 } else { 0.0 }
+                            + if lower_symbol.contains(term) {
+                                1.5
+                            } else {
+                                0.0
+                            })
                 })
                 .sum::<f32>();
             let prior = if self.code {
@@ -349,6 +356,7 @@ impl Selection {
                     path: path.to_owned(),
                     line,
                     text: text.to_owned(),
+                    symbol: symbol.to_owned(),
                     lexical,
                     test_only,
                 });
@@ -420,7 +428,7 @@ impl Searcher<'_> {
             let query_vector = self.query_vector(query, &mut stats)?;
             let prompts: Vec<_> = chunks
                 .iter()
-                .map(|candidate| format!("title: none | text: {}", candidate.text))
+                .map(|candidate| input::prompt(&candidate.symbol, &candidate.text))
                 .collect();
             let vectors = self.vectors(&prompts, &mut stats)?;
             for (candidate, vector) in chunks.into_iter().zip(vectors) {
@@ -463,6 +471,7 @@ impl Searcher<'_> {
                             path: candidate.path,
                             line: candidate.line,
                             text: candidate.text,
+                            symbol: candidate.symbol,
                             score,
                         },
                     ));
@@ -640,6 +649,7 @@ mod tests {
             path: format!("p{:03}", 99 - i),
             line: i,
             text: String::new(),
+            symbol: String::new(),
             lexical: (i % 4) as f32,
             test_only: false,
         };

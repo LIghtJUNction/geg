@@ -178,6 +178,9 @@ pub struct Args {
     /// Inference device: auto selects an available GPU, gpu requires one, cpu disables offload
     #[arg(long, global = true, env = "GEG_DEVICE", default_value = "auto", value_parser = ["auto", "gpu", "cpu"])]
     pub device: String,
+    /// GPU device index used for inference (see GEG_DEBUG output for the device list)
+    #[arg(long, global = true, env = "GEG_GPU_DEVICE", value_parser = clap::value_parser!(u32).range(0..=15))]
+    pub gpu_device: Option<u32>,
     /// Embed every chunk instead of fast lexical candidate selection (slower, broader recall)
     #[arg(long, global = true)]
     pub exhaustive: bool,

@@ -44,7 +44,7 @@ geg query --code 'retry failed requests'
 
 - **快速开始搜索**：未建索引时流式扫描文本，先筛选少量候选，再用模型做语义重排，避免第一次嵌入整个仓库。
 - **明确区分快速与完整检索**：默认最多重排 32 个词法候选；`--exhaustive` 或完整索引提供更广的语义覆盖。
-- **自动使用 GPU**：`--device auto` 默认开启；`--device gpu` 强制 GPU，没有兼容设备时明确报错，而不是悄悄换 CPU。
+- **自动使用 GPU**：`--device auto` 默认开启；`--device gpu` 强制 GPU，没有兼容设备时明确报错，而不是悄悄换 CPU；多 GPU 可用 `--gpu-device N`（或 `GEG_GPU_DEVICE`）指定设备。
 - **重复调用复用向量**：内容寻址缓存；全命中时不加载推理模型。连续查询还可使用常驻交互模式。
 - **大型仓库有显式索引**：默认位于 `./.geg/index.sqlite3`；同一索引内重复文本共享向量，文档向量不再额外保留全局副本。
 - **适合 agent**：默认 Markdown 表格、可选 JSONL、配套技能、0 / 1 / 2 退出码。终端进度和提示只写 stderr。
@@ -165,7 +165,7 @@ geg --threshold 0.75 --code 'authentication' src/
 geg --threshold -1 -k 5 'authentication' src/  # 不按阈值过滤，观察候选
 ```
 
-默认 8 行、最多 1024 UTF-8 字节为一个块；`--chunk-lines 1` 更接近逐行语义过滤。余弦相似度不是概率，阈值需要在自己的语料上调整。
+默认 8 行、最多 1024 UTF-8 字节为一个块；遇到 `fn`/`def`/`class`/`impl` 等声明会自动切块，并把声明签名作为上下文一并嵌入，命中结果显示所在函数（`symbol` 列 / `--format pretty` 的 `in …`）。旧索引需重新 `geg index`。`--chunk-lines 1` 更接近逐行语义过滤。余弦相似度不是概率，阈值需要在自己的语料上调整。
 
 ### 进度和目录规则
 

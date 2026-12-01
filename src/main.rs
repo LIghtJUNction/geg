@@ -194,14 +194,15 @@ fn print_response(out: &mut impl Write, response: &search::Response, args: &Args
     }
     if !args.json && args.format == "md" {
         if !response.hits.is_empty() {
-            writeln!(out, "| path | line | score | text |")?;
-            writeln!(out, "| --- | ---: | ---: | --- |")?;
+            writeln!(out, "| path | line | symbol | score | text |")?;
+            writeln!(out, "| --- | ---: | --- | ---: | --- |")?;
             for hit in &response.hits {
                 writeln!(
                     out,
-                    "| {} | {} | {:.4} | {} |",
+                    "| {} | {} | {} | {:.4} | {} |",
                     markdown_cell(&hit.path),
                     hit.line,
+                    markdown_cell(&hit.symbol),
                     hit.score,
                     markdown_cell(hit.text.trim_end())
                 )?;

@@ -180,6 +180,7 @@ pub fn run(args: &Args, model: PathBuf, cache_path: PathBuf) -> Result<Option<Hi
                         line: 1,
                         score: 0.0,
                         text: String::new(),
+                        symbol: String::new(),
                     },
                     |item, columns| columns[0] = item.path.as_str().into(),
                 );

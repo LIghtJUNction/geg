@@ -14,7 +14,7 @@ use crate::{
     search::{Hit, Response, Searcher, Stats, insert_hit},
 };
 
-const INDEX_FORMAT: &str = "geg-index-v2-single-vector-store";
+const INDEX_FORMAT: &str = "geg-index-v3-symbols";
 
 pub fn default_path() -> Result<PathBuf> {
     Ok(std::env::current_dir()?.join(".geg/index.sqlite3"))
@@ -28,8 +28,8 @@ fn open(path: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS meta_v1 (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS files_v1 (path TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS vectors_v1 (key BLOB PRIMARY KEY, vector BLOB NOT NULL) WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS chunks_v2 (path TEXT NOT NULL, line INTEGER NOT NULL, text TEXT NOT NULL, vector_key BLOB NOT NULL);
-        CREATE INDEX IF NOT EXISTS chunks_vector_key ON chunks_v2(vector_key);")?;
+        CREATE TABLE IF NOT EXISTS chunks_v3 (path TEXT NOT NULL, line INTEGER NOT NULL, text TEXT NOT NULL, vector_key BLOB NOT NULL, symbol TEXT NOT NULL DEFAULT '');
+        CREATE INDEX IF NOT EXISTS chunks_vector_key ON chunks_v3(vector_key);")?;
     Ok(db)
 }
 
@@ -69,7 +69,7 @@ impl Searcher<'_> {
         let mut shm = output.as_os_str().to_os_string();
         shm.push("-shm");
         let transaction = db.transaction()?;
-        transaction.execute("DELETE FROM chunks_v2", [])?;
+        transaction.execute("DELETE FROM chunks_v3", [])?;
         transaction.execute("DELETE FROM files_v1", [])?;
         let mut stats = Stats::default();
         input::visit_files(paths, self.args.no_ignore, self.args.hidden, |path| {
@@ -79,11 +79,11 @@ impl Searcher<'_> {
             }
             self.read_file(&absolute, |this, reader, label| {
                 transaction.execute("INSERT OR IGNORE INTO files_v1 VALUES (?1)", [label])?;
-                input::chunks(reader, this.args.chunk_lines, |line, text| {
+                input::chunks(reader, this.args.chunk_lines, |line, text, symbol| {
                     if !input::searchable(text) {
                         return Ok(());
                     }
-                    let prompt = format!("title: none | text: {text}");
+                    let prompt = input::prompt(symbol, text);
                     let prompt = if this.args.ignore_case {
                         prompt.to_lowercase()
                     } else {
@@ -110,12 +110,13 @@ impl Searcher<'_> {
                             .execute(params![key.as_bytes().as_slice(), bytes])?;
                     }
                     transaction
-                        .prepare_cached("INSERT INTO chunks_v2 VALUES (?1, ?2, ?3, ?4)")?
+                        .prepare_cached("INSERT INTO chunks_v3 VALUES (?1, ?2, ?3, ?4, ?5)")?
                         .execute(params![
                             label,
                             i64::try_from(line)?,
                             text,
-                            key.as_bytes().as_slice()
+                            key.as_bytes().as_slice(),
+                            symbol
                         ])?;
                     stats.chunks += 1;
                     this.progress.update(&stats);
@@ -139,10 +140,11 @@ impl Searcher<'_> {
         }
         // Prune removed/changed chunks, duplicate content shares one vector locally too.
         transaction.execute(
-            "DELETE FROM vectors_v1 WHERE key NOT IN (SELECT vector_key FROM chunks_v2)",
+            "DELETE FROM vectors_v1 WHERE key NOT IN (SELECT vector_key FROM chunks_v3)",
             [],
         )?;
-        transaction.execute_batch("DROP TABLE IF EXISTS chunks_v1;")?;
+        transaction
+            .execute_batch("DROP TABLE IF EXISTS chunks_v1; DROP TABLE IF EXISTS chunks_v2;")?;
         transaction.commit()?;
         db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         // A failure before commit never removes the user's last cached generation.
@@ -193,7 +195,7 @@ impl Searcher<'_> {
             counts.insert(path?, 0u64);
         }
         stats.files = counts.len() as u64;
-        let mut statement = db.prepare("SELECT c.path, c.line, c.text, v.vector FROM chunks_v2 c JOIN vectors_v1 v ON v.key=c.vector_key")?;
+        let mut statement = db.prepare("SELECT c.path, c.line, c.text, v.vector, c.symbol FROM chunks_v3 c JOIN vectors_v1 v ON v.key=c.vector_key")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let text: String = row.get(2)?;
@@ -220,6 +222,7 @@ impl Searcher<'_> {
                         line: u64::try_from(row.get::<_, i64>(1)?)?,
                         text,
                         score,
+                        symbol: row.get(4)?,
                     },
                     self.limit(),
                 );

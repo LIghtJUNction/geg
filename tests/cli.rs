@@ -359,7 +359,7 @@ fn markdown_has_one_schema_and_escapes_source_content() {
     f.seed("title: none | text: security\n", true);
     // The punctuation-only chunk is deliberately not seeded: it must not invoke the model.
     let out = stdout(&f.run(&["--format", "md", "login", "a.txt"]));
-    assert_eq!(out.matches("| path | line | score | text |").count(), 1);
+    assert_eq!(out.matches("| path | line | symbol | score | text |").count(), 1);
     assert_eq!(out.lines().count(), 4);
     assert!(
         out.contains("a &#124; &lt;script&gt; &#96;code&#96;"),
@@ -455,7 +455,7 @@ fn index_owns_one_vector_copy_and_cache_clean_protects_indexes_and_models() {
     );
     assert_eq!(
         index
-            .query_row("SELECT count(*) FROM chunks_v2", [], |r| r.get::<_, i64>(0))
+            .query_row("SELECT count(*) FROM chunks_v3", [], |r| r.get::<_, i64>(0))
             .unwrap(),
         2
     );

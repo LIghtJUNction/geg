@@ -24,6 +24,8 @@ pub struct Hit {
     pub line: u64,
     pub score: f32,
     pub text: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub symbol: String,
 }
 
 #[derive(Default, Serialize)]
@@ -160,6 +162,7 @@ impl<'a> Searcher<'a> {
                 threads,
                 self.dimensions,
                 &self.args.device,
+                self.args.gpu_device,
             )?;
             self.progress.device(engine.device);
             self.engine = Some(engine);
@@ -396,12 +399,12 @@ impl<'a> Searcher<'a> {
         stats: &mut Stats,
     ) -> Result<()> {
         counts.entry(path.to_owned()).or_default();
-        input::chunks(reader, self.args.chunk_lines, |line, text| {
+        input::chunks(reader, self.args.chunk_lines, |line, text, symbol| {
             if !input::searchable(text) || counts[path] >= self.args.max_count.unwrap_or(u64::MAX) {
                 return Ok(());
             }
             stats.chunks += 1;
-            let vector = self.vector(&format!("title: none | text: {text}"), stats)?;
+            let vector = self.vector(&input::prompt(symbol, text), stats)?;
             let score = best_score(query, &vector);
             if self.accepts(score) {
                 let remaining = self.args.max_count.unwrap_or(u64::MAX) - counts[path];
@@ -414,6 +417,7 @@ impl<'a> Searcher<'a> {
                         line,
                         score,
                         text,
+                        symbol: symbol.to_owned(),
                     },
                     self.limit(),
                 );
@@ -469,6 +473,7 @@ mod tests {
                     line,
                     score,
                     text: "x".into(),
+                    symbol: String::new(),
                 },
                 3,
             );

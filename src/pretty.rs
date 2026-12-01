@@ -35,6 +35,15 @@ pub fn print(out: &mut impl Write, response: &Response, args: &Args) -> Result<(
             hit.score,
             reset
         )?;
+        if !hit.symbol.is_empty() {
+            writeln!(
+                out,
+                "  {}in {}{}",
+                style("\x1b[35m"),
+                crate::safe_text(&hit.symbol),
+                reset
+            )?;
+        }
         let width = last.to_string().len();
         for (offset, line) in hit.text.lines().enumerate() {
             writeln!(

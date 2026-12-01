@@ -1,6 +1,6 @@
 [package]
 name = "geg"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Geg Embeds Gemma: offline semantic grep with EmbeddingGemma 2 and persistent vector caching"

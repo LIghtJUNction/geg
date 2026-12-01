@@ -38,7 +38,13 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn load(path: &Path, threads: u32, dimensions: usize, device: &str) -> Result<Self> {
+    pub fn load(
+        path: &Path,
+        threads: u32,
+        dimensions: usize,
+        device: &str,
+        gpu_device: Option<u32>,
+    ) -> Result<Self> {
         ensure!(
             [128, 256, 512, 768].contains(&dimensions),
             "invalid embedding dimensions"
@@ -58,6 +64,7 @@ impl Engine {
             path,
             &LlamaModelParams::default()
                 .with_n_gpu_layers(if gpu { u32::MAX } else { 0 })
+                .with_main_gpu(i32::try_from(gpu_device.unwrap_or(0))?)
                 .with_load_mode(LlamaLoadMode::Auto),
         )
         .context("loading GGUF; use a text-only EmbeddingGemma 2 GGUF")?;

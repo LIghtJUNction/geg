@@ -112,6 +112,18 @@ export GEG_MODEL="$HOME/.cache/geg/models/embeddinggemma-2-UD-Q4_K_XL.gguf"
 
 这是用户显式执行的一次性下载，`curl` 显示下载进度。**geg 不自动下载模型**；模型缺失时明确报错。可在联网机器下载后离线拷贝，以 `--model` / `GEG_MODEL` 指定任何位置的模型。Linux 默认模型位于用户缓存目录 `models/` 下；macOS / Windows 推荐显式指定路径。
 
+`--model` / `GEG_MODEL` 可指向任意适配的量化 GGUF，例如 `Q8_0`、`Q4_K_M`；geg 只验证模型架构与 768 维输出，不限制量化类型。若手头是 F16 / BF16 源 GGUF，可用 llama.cpp 的 `llama-quantize` 生成更小的权重：
+
+```sh
+# 较高精度
+llama-quantize embeddinggemma-2-F16.gguf embeddinggemma-2-Q8_0.gguf Q8_0
+
+# 更小体积
+llama-quantize embeddinggemma-2-F16.gguf embeddinggemma-2-Q4_K_M.gguf Q4_K_M
+```
+
+量化会影响检索质量，建议用自有语料比较效果；不要把已量化模型反复量化作为常规流程。设置 `GEG_DEBUG=1` 时会打印模型路径对应的 `general.file_type`。模型文件的内容哈希参与向量缓存键，因此切换原始、Q8_0 或 Q4_K_M 模型不会混用缓存。
+
 ```powershell
 $env:GEG_MODEL = 'C:\Models\embeddinggemma-2-UD-Q4_K_XL.gguf'
 geg --code 'validate a password' .\src\
@@ -165,6 +177,9 @@ geg --code '重试逻辑' .
 
 # 增加候选数，花更多推理时间换取更大的候选范围
 geg --candidates 128 --code 'retry failed requests' .
+
+# 若仓库已有 .codegraph 索引，加入精准符号候选并覆盖启发式符号名
+geg --codegraph --code 'retry failed requests' .
 
 # 不做候选筛选：为每个文本块计算/读取向量，第一次可能明显更慢
 geg --exhaustive --code 'retry failed requests' .
@@ -228,6 +243,7 @@ geg index src/ docs/
 ```toml
 # .gegrc.toml
 code = true
+codegraph = false        # 有本地 .codegraph 索引时增强候选与符号名
 device = "auto"          # auto | gpu | cpu
 format = "md"            # md | grep；机器逐条输出可设 jsonl = true
 top = 10
@@ -274,6 +290,7 @@ geg cache clean --jsonl
 geg --cache /private/cache.db cache info
 ```
 
+- 向量键包含模型文件内容哈希、维度和输入文本；替换为不同量化/权重后会建立独立条目，不会与旧模型结果混用。
 - 清理**保留模型和项目索引**；也不会递归删除整个目录。误把 `--cache` 指向项目索引或其他数据库时拒绝清理。
 - 默认全局占用超过 **10 GiB** 时，每次执行搜索/索引命令在 stderr 提示检查和清理；不是自动删除，也不是硬配额。总量包含默认缓存目录中的模型/文件，以及位于目录外的自定义向量数据库。
 - `--cache-warning-gb NUM` / 配置 `cache_warning_gb` 调整阈值；0 关闭提示。

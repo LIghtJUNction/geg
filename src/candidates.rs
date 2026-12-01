@@ -1,5 +1,6 @@
 //! Bounded first-pass retrieval for unindexed repositories. Not exhaustive semantic search.
 use crate::{
+    codegraph,
     hybrid::{self, Bm25Corpus, reciprocal_rank_fusion},
     input,
     search::{Hit, Response, Searcher, Stats, best_score},
@@ -233,6 +234,32 @@ impl Selection {
         chunks.truncate(final_limit);
         chunks
     }
+    fn inject_codegraph(&mut self, symbols: &[codegraph::Symbol], chunk_lines: u32) {
+        const SYMBOL_BOOST: f32 = 32.0;
+        for symbol in symbols {
+            let retained = std::mem::take(&mut self.chunks).into_iter().filter(|item| {
+                item.0.path != symbol.path
+                    || item.0.line < symbol.start_line
+                    || item.0.line > symbol.end_line
+            });
+            self.chunks = retained.collect();
+            for chunk in codegraph::chunks(symbol, chunk_lines) {
+                self.offer(Candidate {
+                    path: symbol.path.clone(),
+                    line: chunk.line,
+                    text: chunk.text,
+                    symbol: symbol.name.clone(),
+                    lexical: SYMBOL_BOOST,
+                    boost: SYMBOL_BOOST,
+                    frequencies: vec![0; self.terms.len()],
+                    token_length: 0,
+                    test_only: Path::new(&symbol.path)
+                        .components()
+                        .any(|part| matches!(part.as_os_str().to_str(), Some("tests" | "scripts"))),
+                });
+            }
+        }
+    }
     fn collect(
         &mut self,
         reader: impl BufRead,
@@ -386,6 +413,12 @@ impl Searcher<'_> {
                 self.collect_file(&path, &mut selection, &mut stats, false)?;
             }
         }
+        let symbols = if self.args.codegraph {
+            codegraph::lookup(&self.args.paths, &selection.terms)
+        } else {
+            Vec::new()
+        };
+        selection.inject_codegraph(&symbols, self.args.chunk_lines);
         let chunks = selection.rerank_bm25(candidate_limit);
         stats.candidate_chunks = chunks.len() as u64;
         if stats.chunks > stats.candidate_chunks && !self.args.quiet && !self.args.no_messages {
@@ -473,13 +506,16 @@ impl Searcher<'_> {
                         rank -= 0.001;
                     }
                 }
+                let symbol = codegraph::symbol_at(&symbols, &candidate.path, candidate.line)
+                    .filter(|name| !name.is_empty())
+                    .map_or(candidate.symbol, str::to_owned);
                 ranked.push((
                     rank,
                     Hit {
                         path: candidate.path,
                         line: candidate.line,
                         text: candidate.text,
-                        symbol: candidate.symbol,
+                        symbol,
                         score,
                     },
                 ));

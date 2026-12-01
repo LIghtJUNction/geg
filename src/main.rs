@@ -3,6 +3,7 @@ mod cache;
 mod cache_management;
 mod candidates;
 mod cli;
+mod codegraph;
 mod config;
 mod embedding;
 mod hybrid;

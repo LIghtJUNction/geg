@@ -468,7 +468,7 @@ fn dotfile_config_cli_env_precedence_and_validation() {
     f.seed("title: none | text: flowers\n", false);
     f.write(
         ".gegrc.toml",
-        "model = 'not-the-model.gguf'\ncode = true\njsonl = true\ntop = 1\nthreshold = 0.8\n",
+        "model = 'not-the-model.gguf'\ncode = true\ncodegraph = true\njsonl = true\ntop = 1\nthreshold = 0.8\n",
     );
     let out = stdout(&f.run(&["login", "a.txt"]));
     let hit: serde_json::Value = serde_json::from_str(out.trim()).unwrap();

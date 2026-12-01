@@ -359,7 +359,11 @@ fn markdown_has_one_schema_and_escapes_source_content() {
     f.seed("title: none | text: security\n", true);
     // The punctuation-only chunk is deliberately not seeded: it must not invoke the model.
     let out = stdout(&f.run(&["--format", "md", "login", "a.txt"]));
-    assert_eq!(out.matches("| path | line | symbol | score | text |").count(), 1);
+    assert_eq!(
+        out.matches("| path | line | symbol | score | text |")
+            .count(),
+        1
+    );
     assert_eq!(out.lines().count(), 4);
     assert!(
         out.contains("a &#124; &lt;script&gt; &#96;code&#96;"),
@@ -455,7 +459,7 @@ fn index_owns_one_vector_copy_and_cache_clean_protects_indexes_and_models() {
     );
     assert_eq!(
         index
-            .query_row("SELECT count(*) FROM chunks_v3", [], |r| r.get::<_, i64>(0))
+            .query_row("SELECT count(*) FROM chunks_v4", [], |r| r.get::<_, i64>(0))
             .unwrap(),
         2
     );
@@ -475,6 +479,51 @@ fn index_owns_one_vector_copy_and_cache_clean_protects_indexes_and_models() {
     f.seed("task: search result | query: login", true);
     assert!(f.run(&["query", "login"]).status.success());
     assert!(f.run(&["index", "a.txt"]).status.success());
+}
+
+#[test]
+fn hybrid_fusion_promotes_exact_terms_without_bypassing_cosine_threshold() {
+    let f = Fixture::new();
+    f.write("semantic.txt", "flowers\n");
+    f.write("exact.txt", "security\n");
+    f.seed("task: search result | query: security", true);
+    f.seed("title: none | text: flowers\n", true);
+    f.seed("title: none | text: security\n", false);
+
+    let fast: serde_json::Value = serde_json::from_str(
+        stdout(&f.run(&[
+            "--jsonl",
+            "--threshold",
+            "-1",
+            "security",
+            "semantic.txt",
+            "exact.txt",
+        ]))
+        .lines()
+        .next()
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(fast["path"].as_str().unwrap().ends_with("exact.txt"));
+    assert!(
+        f.run(&["index", "semantic.txt", "exact.txt"])
+            .status
+            .success()
+    );
+    let indexed: serde_json::Value = serde_json::from_str(
+        stdout(&f.run(&["query", "--jsonl", "--threshold", "-1", "security"]))
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(indexed["path"].as_str().unwrap().ends_with("exact.txt"));
+    assert!(indexed["score"].as_f64().unwrap() < 0.15);
+
+    let thresholded = stdout(&f.run(&["query", "--jsonl", "security"]));
+    assert!(thresholded.lines().all(
+        |line| serde_json::from_str::<serde_json::Value>(line).unwrap()["text"] != "security\n"
+    ));
 }
 
 #[test]

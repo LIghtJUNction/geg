@@ -1,12 +1,13 @@
 //! Bounded first-pass retrieval for unindexed repositories. Not exhaustive semantic search.
 use crate::{
+    hybrid::{self, Bm25Corpus, reciprocal_rank_fusion},
     input,
     search::{Hit, Response, Searcher, Stats, best_score},
 };
 use anyhow::{Result, ensure};
 use std::{
     cmp::{Ordering, Reverse},
-    collections::{BTreeMap, BTreeSet, BinaryHeap},
+    collections::{BTreeMap, BinaryHeap},
     fs::File,
     io::{BufRead, BufReader, IsTerminal},
     path::Path,
@@ -19,6 +20,9 @@ struct Candidate {
     text: String,
     symbol: String,
     lexical: f32,
+    boost: f32,
+    frequencies: Vec<u32>,
+    token_length: usize,
     test_only: bool,
 }
 impl PartialEq for Candidate {
@@ -45,64 +49,9 @@ struct Selection {
     fuzzy: Vec<nucleo::pattern::Atom>,
     matcher: nucleo::Matcher,
     chunks: BinaryHeap<Reverse<Candidate>>,
+    corpus: Bm25Corpus,
     limit: usize,
     code: bool,
-}
-
-fn is_cjk(c: char) -> bool {
-    matches!(c as u32, 0x3400..=0x9fff | 0x20000..=0x2ffff)
-}
-
-fn terms(query: &str) -> Vec<String> {
-    let query = query.to_lowercase();
-    let mut terms = BTreeSet::new();
-    for token in query.split(|c: char| !c.is_alphanumeric()) {
-        if token.chars().count() >= 2 {
-            terms.insert(token.to_owned());
-        }
-    }
-    for token in query.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if token.len() >= 2 {
-            terms.insert(token.to_owned());
-        }
-    }
-    let chars: Vec<_> = query.chars().collect();
-    for pair in chars.windows(2) {
-        if pair.iter().all(|&c| is_cjk(c)) {
-            terms.insert(pair.iter().collect());
-        }
-    }
-    // Transparent, bounded query hints, not a general translation model. The original
-    // query still drives embedding similarity; these only improve candidate recall.
-    for (chinese, english) in [
-        ("主函数", &["main", "entrypoint"][..]),
-        ("入口", &["main", "entrypoint"]),
-        ("哈希", &["hash", "blake3"]),
-        ("缓存", &["cache"]),
-        ("重试", &["retry", "backoff"]),
-        ("鉴权", &["auth", "authentication"]),
-        ("权限", &["permission", "denied"]),
-        ("清理", &["clean", "remove"]),
-        ("配置", &["config", "configuration"]),
-        ("分块", &["chunks", "chunk"]),
-        ("向量", &["vector", "embedding"]),
-        ("模型", &["model"]),
-        ("进度", &["progress"]),
-        ("键盘", &["key", "event"]),
-        ("终端", &["terminal"]),
-        ("退出", &["drop", "shutdown"]),
-        ("恢复", &["restore", "disable_raw_mode"]),
-        ("删除", &["delete", "clean", "remove"]),
-        ("编码", &["encode"]),
-        ("序列", &["sequence"]),
-        ("彩色", &["color", "colored", "pretty"]),
-        ("输出", &["print", "output"]),
-    ] {
-        if query.contains(chinese) {
-            terms.extend(english.iter().map(|s| (*s).to_owned()));
-        }
-    }
-    terms.into_iter().collect()
 }
 
 fn generated(path: &Path) -> bool {
@@ -248,11 +197,13 @@ impl Selection {
                 )
             })
             .collect();
+        let corpus = Bm25Corpus::new(terms.len());
         Self {
             terms,
             fuzzy,
             matcher: nucleo::Matcher::new(nucleo::Config::DEFAULT.match_paths()),
             chunks: BinaryHeap::with_capacity(limit),
+            corpus,
             limit,
             code: false,
         }
@@ -264,9 +215,22 @@ impl Selection {
             *self.chunks.peek_mut().expect("nonempty candidate heap") = Reverse(candidate);
         }
     }
+    #[cfg(test)]
     fn ordered(self) -> Vec<Candidate> {
         let mut chunks: Vec<_> = self.chunks.into_iter().map(|item| item.0).collect();
         chunks.sort_unstable_by(|a, b| b.cmp(a));
+        chunks
+    }
+    fn rerank_bm25(mut self, final_limit: usize) -> Vec<Candidate> {
+        let mut chunks: Vec<_> = self.chunks.drain().map(|item| item.0).collect();
+        for candidate in &mut chunks {
+            candidate.lexical = self
+                .corpus
+                .score(&candidate.frequencies, candidate.token_length)
+                + candidate.boost;
+        }
+        chunks.sort_unstable_by(|a, b| b.cmp(a));
+        chunks.truncate(final_limit);
         chunks
     }
     fn collect(
@@ -313,7 +277,10 @@ impl Selection {
             } else {
                 lower.clone()
             };
-            let lexical: f32 = self
+            let frequencies = hybrid::frequencies(&self.terms, &identifiers);
+            let token_length = hybrid::tokenize(&identifiers).len();
+            self.corpus.observe(&frequencies, token_length);
+            let term_score: f32 = self
                 .terms
                 .iter()
                 .map(|term| {
@@ -324,15 +291,22 @@ impl Selection {
                                 0.15 * lower.matches(term.as_str()).take(3).count() as f32
                             } else {
                                 0.0
-                            }
-                            + if lower_path.contains(term) { 2.0 } else { 0.0 }
+                            })
+                })
+                .sum::<f32>();
+            let path_symbol_bonus: f32 = self
+                .terms
+                .iter()
+                .map(|term| {
+                    (term.chars().count() as f32).sqrt()
+                        * (if lower_path.contains(term) { 2.0 } else { 0.0 }
                             + if lower_symbol.contains(term) {
                                 1.5
                             } else {
                                 0.0
                             })
                 })
-                .sum::<f32>();
+                .sum();
             let prior = if self.code {
                 source_priority(&lower_path)
             } else {
@@ -343,8 +317,9 @@ impl Selection {
             } else {
                 0.0
             };
-            let lexical =
-                (lexical + fuzzy_bonus + prior + symbol_bonus) / (1.0 + text.len() as f32 / 2048.0);
+            let boost = (fuzzy_bonus + path_symbol_bonus + prior + symbol_bonus)
+                / (1.0 + text.len() as f32 / 2048.0);
+            let lexical = term_score / (1.0 + text.len() as f32 / 2048.0) + boost;
             let worth_keeping = file.chunks.len() < file.limit
                 || file.chunks.peek().is_some_and(|worst| {
                     lexical.total_cmp(&worst.0.lexical).is_gt()
@@ -358,6 +333,9 @@ impl Selection {
                     text: text.to_owned(),
                     symbol: symbol.to_owned(),
                     lexical,
+                    boost,
+                    frequencies,
+                    token_length,
                     test_only,
                 });
             }
@@ -375,9 +353,11 @@ impl Searcher<'_> {
         self.progress
             .begin("scanning text and selecting candidates (no full-repository embedding)");
         let mut stats = Stats::default();
+        let candidate_limit = self.args.candidates as usize;
+        let pool_limit = candidate_limit.saturating_mul(4);
         let mut selection = Selection {
             code: self.args.code,
-            ..Selection::new(terms(query), self.args.candidates as usize)
+            ..Selection::new(hybrid::terms(query), pool_limit)
         };
         let paths = self.args.paths.clone();
         if paths.is_empty() {
@@ -406,7 +386,8 @@ impl Searcher<'_> {
                 self.collect_file(&path, &mut selection, &mut stats, false)?;
             }
         }
-        stats.candidate_chunks = selection.chunks.len() as u64;
+        let chunks = selection.rerank_bm25(candidate_limit);
+        stats.candidate_chunks = chunks.len() as u64;
         if stats.chunks > stats.candidate_chunks && !self.args.quiet && !self.args.no_messages {
             self.progress.message(format!(
                 "geg: fast search: scanned {} chunks in {} files, semantically reranking {} lexical candidates. This is not exhaustive; use --exhaustive or a full index for broader semantic recall.",
@@ -421,8 +402,7 @@ impl Searcher<'_> {
         }
         let mut counts = BTreeMap::new();
         let mut hits = Vec::new();
-        let query_terms = selection.terms.clone();
-        let chunks = selection.ordered();
+        let query_terms = hybrid::terms(query);
         let mut ranked = Vec::new();
         if !chunks.is_empty() {
             let query_vector = self.query_vector(query, &mut stats)?;
@@ -431,51 +411,78 @@ impl Searcher<'_> {
                 .map(|candidate| input::prompt(&candidate.symbol, &candidate.text))
                 .collect();
             let vectors = self.vectors(&prompts, &mut stats)?;
+            let mut scored = Vec::new();
             for (candidate, vector) in chunks.into_iter().zip(vectors) {
                 let score = best_score(&query_vector, &vector);
-                let count = counts.entry(candidate.path.clone()).or_insert(0);
                 if self.accepts(score) {
-                    *count += candidate.text.lines().count() as u64;
-                    let rank = if self.args.code {
-                        let symbol = if declaration_match(&query_terms, &candidate.text) {
-                            0.15
-                        } else {
-                            0.0
-                        };
-                        let support = (candidate.test_only
-                            || Path::new(&candidate.path).components().any(|part| {
-                                matches!(part.as_os_str().to_str(), Some("tests" | "scripts"))
-                            }))
-                            && !query_terms.iter().any(|term| {
-                                [
-                                    "test",
-                                    "tests",
-                                    "script",
-                                    "scripts",
-                                    "benchmark",
-                                    "regression",
-                                    "测试",
-                                    "脚本",
-                                ]
-                                .contains(&term.as_str())
-                            });
-                        let support_penalty = if support { 0.25 } else { 0.0 };
-                        0.6 * score + 0.4 * candidate.lexical / (candidate.lexical + 8.0) + symbol
-                            - support_penalty
-                    } else {
-                        score
-                    };
-                    ranked.push((
-                        rank,
-                        Hit {
-                            path: candidate.path,
-                            line: candidate.line,
-                            text: candidate.text,
-                            symbol: candidate.symbol,
-                            score,
-                        },
-                    ));
+                    scored.push((candidate, score));
                 }
+            }
+            scored.sort_unstable_by(|(a, a_score), (b, b_score)| {
+                b_score
+                    .total_cmp(a_score)
+                    .then_with(|| a.path.cmp(&b.path))
+                    .then_with(|| a.line.cmp(&b.line))
+            });
+            let vector_ranks: BTreeMap<_, _> = scored
+                .iter()
+                .enumerate()
+                .map(|(rank, (candidate, _))| ((candidate.path.clone(), candidate.line), rank + 1))
+                .collect();
+            scored.sort_unstable_by(|(a, _), (b, _)| {
+                b.lexical
+                    .total_cmp(&a.lexical)
+                    .then_with(|| a.path.cmp(&b.path))
+                    .then_with(|| a.line.cmp(&b.line))
+            });
+            let lexical_ranks: BTreeMap<_, _> = scored
+                .iter()
+                .enumerate()
+                .map(|(rank, (candidate, _))| ((candidate.path.clone(), candidate.line), rank + 1))
+                .collect();
+            for (candidate, score) in scored {
+                let count = counts.entry(candidate.path.clone()).or_insert(0);
+                *count += candidate.text.lines().count() as u64;
+                let key = (candidate.path.clone(), candidate.line);
+                let mut rank = reciprocal_rank_fusion(
+                    vector_ranks.get(&key).copied(),
+                    lexical_ranks.get(&key).copied(),
+                );
+                if self.args.code {
+                    if declaration_match(&query_terms, &candidate.text) {
+                        rank += 0.001;
+                    }
+                    let support = (candidate.test_only
+                        || Path::new(&candidate.path).components().any(|part| {
+                            matches!(part.as_os_str().to_str(), Some("tests" | "scripts"))
+                        }))
+                        && !query_terms.iter().any(|term| {
+                            [
+                                "test",
+                                "tests",
+                                "script",
+                                "scripts",
+                                "benchmark",
+                                "regression",
+                                "测试",
+                                "脚本",
+                            ]
+                            .contains(&term.as_str())
+                        });
+                    if support {
+                        rank -= 0.001;
+                    }
+                }
+                ranked.push((
+                    rank,
+                    Hit {
+                        path: candidate.path,
+                        line: candidate.line,
+                        text: candidate.text,
+                        symbol: candidate.symbol,
+                        score,
+                    },
+                ));
             }
         }
         ranked.sort_unstable_by(|(a, x), (b, y)| {
@@ -511,6 +518,7 @@ impl Searcher<'_> {
         impl Drop for Local<'_> {
             fn drop(&mut self) {
                 let mut merged = self.merged.lock().expect("candidate merge poisoned");
+                merged.0.corpus.merge(&self.selection.corpus);
                 for candidate in self.selection.chunks.drain() {
                     merged.0.offer(candidate.0);
                 }
@@ -608,6 +616,7 @@ impl Searcher<'_> {
         for candidate in collected.chunks {
             selection.offer(candidate.0);
         }
+        selection.corpus.merge(&collected.corpus);
         stats.chunks += local_stats.chunks;
         stats.skipped_files += local_stats.skipped_files;
         for _ in 0..local_stats.files {
@@ -642,6 +651,7 @@ impl Searcher<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hybrid::terms;
     #[test]
     fn bounded_heap_matches_full_sort_with_stable_ties() {
         let mut selection = Selection::new(vec![], 7);
@@ -651,6 +661,9 @@ mod tests {
             text: String::new(),
             symbol: String::new(),
             lexical: (i % 4) as f32,
+            boost: 0.0,
+            frequencies: vec![],
+            token_length: 0,
             test_only: false,
         };
         for i in 0..100 {

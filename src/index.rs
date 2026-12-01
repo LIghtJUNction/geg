@@ -10,11 +10,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
     cache::Cache,
+    hybrid::{self, reciprocal_rank_fusion},
     input,
-    search::{Hit, Response, Searcher, Stats, insert_hit},
+    search::{Hit, Response, Searcher, Stats},
 };
 
-const INDEX_FORMAT: &str = "geg-index-v4-incremental";
+const INDEX_FORMAT: &str = "geg-index-v5-incremental-hybrid";
 
 pub fn default_path() -> Result<PathBuf> {
     Ok(std::env::current_dir()?.join(".geg/index.sqlite3"))
@@ -28,8 +29,9 @@ fn open(path: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS meta_v1 (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS files_v1 (path TEXT PRIMARY KEY, modified_ns INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS vectors_v1 (key BLOB PRIMARY KEY, vector BLOB NOT NULL) WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS chunks_v3 (path TEXT NOT NULL, line INTEGER NOT NULL, text TEXT NOT NULL, vector_key BLOB NOT NULL, symbol TEXT NOT NULL DEFAULT '');
-        CREATE INDEX IF NOT EXISTS chunks_vector_key ON chunks_v3(vector_key);")?;
+        CREATE TABLE IF NOT EXISTS chunks_v4 (id INTEGER PRIMARY KEY, path TEXT NOT NULL, line INTEGER NOT NULL, text TEXT NOT NULL, vector_key BLOB NOT NULL, symbol TEXT NOT NULL DEFAULT '');
+        CREATE INDEX IF NOT EXISTS chunks_v4_vector_key ON chunks_v4(vector_key);
+        CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts_v4 USING fts5(chunk_id UNINDEXED, text, tokenize='unicode61 remove_diacritics 2');")?;
     if !has_column(&db, "files_v1", "modified_ns")? {
         db.execute(
             "ALTER TABLE files_v1 ADD COLUMN modified_ns INTEGER NOT NULL DEFAULT 0",
@@ -43,6 +45,15 @@ fn open(path: &Path) -> Result<Connection> {
         )?;
     }
     Ok(db)
+}
+
+fn delete_chunks(db: &Connection, path: &str) -> Result<()> {
+    db.execute(
+        "DELETE FROM chunks_fts_v4 WHERE chunk_id IN (SELECT id FROM chunks_v4 WHERE path=?1)",
+        [path],
+    )?;
+    db.execute("DELETE FROM chunks_v4 WHERE path=?1", [path])?;
+    Ok(())
 }
 
 fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
@@ -122,7 +133,8 @@ impl Searcher<'_> {
             Ok::<_, anyhow::Error>(rebuild || current.as_deref() != Some(value))
         })?;
         if rebuild {
-            transaction.execute("DELETE FROM chunks_v3", [])?;
+            transaction.execute("DELETE FROM chunks_fts_v4", [])?;
+            transaction.execute("DELETE FROM chunks_v4", [])?;
             transaction.execute("DELETE FROM files_v1", [])?;
         }
         let mut stats = Stats::default();
@@ -146,7 +158,7 @@ impl Searcher<'_> {
                 .optional()?;
             if previous == Some(signature) {
                 let chunks = transaction.query_row(
-                    "SELECT count(*) FROM chunks_v3 WHERE path=?1",
+                    "SELECT count(*) FROM chunks_v4 WHERE path=?1",
                     [&label],
                     |row| row.get::<_, i64>(0),
                 )?;
@@ -156,7 +168,7 @@ impl Searcher<'_> {
                 stats.cache_hits += chunks;
                 return Ok(());
             }
-            transaction.execute("DELETE FROM chunks_v3 WHERE path=?1", [&label])?;
+            delete_chunks(&transaction, &label)?;
             self.read_file(&absolute, |this, reader, label| {
                 input::chunks(reader, this.args.chunk_lines, |line, text, symbol| {
                     if !input::searchable(text) {
@@ -189,7 +201,7 @@ impl Searcher<'_> {
                             .execute(params![key.as_bytes().as_slice(), bytes])?;
                     }
                     transaction
-                        .prepare_cached("INSERT INTO chunks_v3 VALUES (?1, ?2, ?3, ?4, ?5)")?
+                        .prepare_cached("INSERT INTO chunks_v4(path, line, text, vector_key, symbol) VALUES (?1, ?2, ?3, ?4, ?5)")?
                         .execute(params![
                             label,
                             i64::try_from(line)?,
@@ -197,6 +209,10 @@ impl Searcher<'_> {
                             key.as_bytes().as_slice(),
                             symbol
                         ])?;
+                    let chunk_id = transaction.last_insert_rowid();
+                    transaction
+                        .prepare_cached("INSERT INTO chunks_fts_v4(chunk_id, text) VALUES (?1, ?2)")?
+                        .execute(params![chunk_id, hybrid::tokenize(text).join(" ")])?;
                     stats.chunks += 1;
                     this.progress.update(&stats);
                     Ok(())
@@ -215,7 +231,7 @@ impl Searcher<'_> {
             .collect::<rusqlite::Result<_>>()?;
         for path in indexed {
             if !seen.contains(&path) {
-                transaction.execute("DELETE FROM chunks_v3 WHERE path=?1", [&path])?;
+                delete_chunks(&transaction, &path)?;
                 transaction.execute("DELETE FROM files_v1 WHERE path=?1", [&path])?;
             }
         }
@@ -227,11 +243,12 @@ impl Searcher<'_> {
         }
         // Prune removed/changed chunks, duplicate content shares one vector locally too.
         transaction.execute(
-            "DELETE FROM vectors_v1 WHERE key NOT IN (SELECT vector_key FROM chunks_v3)",
+            "DELETE FROM vectors_v1 WHERE key NOT IN (SELECT vector_key FROM chunks_v4)",
             [],
         )?;
-        transaction
-            .execute_batch("DROP TABLE IF EXISTS chunks_v1; DROP TABLE IF EXISTS chunks_v2;")?;
+        transaction.execute_batch(
+            "DROP TABLE IF EXISTS chunks_v1; DROP TABLE IF EXISTS chunks_v2; DROP TABLE IF EXISTS chunks_v3;",
+        )?;
         transaction.commit()?;
         db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         // A failure before commit never removes the user's last cached generation.
@@ -282,19 +299,39 @@ impl Searcher<'_> {
             counts.insert(path?, 0u64);
         }
         stats.files = counts.len() as u64;
-        let mut statement = db.prepare("SELECT c.path, c.line, c.text, v.vector, c.symbol FROM chunks_v3 c JOIN vectors_v1 v ON v.key=c.vector_key")?;
+        let lexical_terms = hybrid::terms(query);
+        let fts_query = lexical_terms
+            .iter()
+            .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let mut lexical_ranks = BTreeMap::new();
+        if !fts_query.is_empty() {
+            let mut statement = db.prepare(
+                "SELECT chunk_id FROM chunks_fts_v4 WHERE chunks_fts_v4 MATCH ?1 ORDER BY bm25(chunks_fts_v4), chunk_id",
+            )?;
+            for (rank, row) in statement
+                .query_map([fts_query], |row| row.get::<_, i64>(0))?
+                .enumerate()
+            {
+                lexical_ranks.insert(row?, rank + 1);
+            }
+        }
+        let mut statement = db.prepare("SELECT c.id, c.path, c.line, c.text, v.vector, c.symbol FROM chunks_v4 c JOIN vectors_v1 v ON v.key=c.vector_key")?;
         let mut rows = statement.query([])?;
+        let mut ranked = Vec::new();
         while let Some(row) = rows.next()? {
-            let text: String = row.get(2)?;
+            let chunk_id: i64 = row.get(0)?;
+            let text: String = row.get(3)?;
             if !input::searchable(&text) {
                 continue;
             }
-            let bytes: Vec<u8> = row.get(3)?;
+            let bytes: Vec<u8> = row.get(4)?;
             let vector = decode(&bytes, self.dimensions)?;
             let score = crate::search::best_score(&query_vector, &vector);
             stats.chunks += 1;
             self.progress.update(&stats);
-            let path: String = row.get(0)?;
+            let path: String = row.get(1)?;
             let count = counts.entry(path.clone()).or_default();
             if self.accepts(score) && *count < self.args.max_count.unwrap_or(u64::MAX) {
                 let text = crate::search::select_lines(
@@ -302,19 +339,54 @@ impl Searcher<'_> {
                     self.args.max_count.unwrap_or(u64::MAX) - *count,
                 );
                 *count += text.lines().count() as u64;
-                insert_hit(
-                    &mut hits,
+                ranked.push((
+                    0.0,
+                    chunk_id,
                     Hit {
                         path,
-                        line: u64::try_from(row.get::<_, i64>(1)?)?,
+                        line: u64::try_from(row.get::<_, i64>(2)?)?,
                         text,
                         score,
-                        symbol: row.get(4)?,
+                        symbol: row.get(5)?,
                     },
-                    self.limit(),
-                );
+                ));
             }
         }
+        ranked.sort_unstable_by(|(_, _, a), (_, _, b)| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.line.cmp(&b.line))
+        });
+        let vector_ranks: BTreeMap<_, _> = ranked
+            .iter()
+            .enumerate()
+            .map(|(rank, (_, id, _))| (*id, rank + 1))
+            .collect();
+        let mut lexical_order: Vec<_> = ranked
+            .iter()
+            .filter_map(|(_, id, _)| lexical_ranks.get(id).copied().map(|rank| (rank, *id)))
+            .collect();
+        lexical_order.sort_unstable();
+        let lexical_ranks: BTreeMap<_, _> = lexical_order
+            .into_iter()
+            .enumerate()
+            .map(|(rank, (_, id))| (id, rank + 1))
+            .collect();
+        for (fusion, id, _) in &mut ranked {
+            *fusion = reciprocal_rank_fusion(
+                vector_ranks.get(id).copied(),
+                lexical_ranks.get(id).copied(),
+            );
+        }
+        ranked.sort_unstable_by(|(a_rank, _, a), (b_rank, _, b)| {
+            b_rank
+                .total_cmp(a_rank)
+                .then_with(|| b.score.total_cmp(&a.score))
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.line.cmp(&b.line))
+        });
+        hits.extend(ranked.into_iter().take(self.limit()).map(|(_, _, hit)| hit));
         self.progress.finish(&stats);
         Ok(Response {
             query: query.to_owned(),

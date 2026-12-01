@@ -5,6 +5,7 @@ mod candidates;
 mod cli;
 mod config;
 mod embedding;
+mod hybrid;
 mod index;
 mod input;
 mod mcp;
